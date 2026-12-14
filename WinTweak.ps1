@@ -1,0 +1,1414 @@
+<#
+    WinTweak – Windows-Optimierung mit Login und moderner Oberfläche
+    ----------------------------------------------------------------
+    • Start (öffentlich): irm https://raw.githubusercontent.com/oysaru/WinTweak/main/WinTweak.ps1 | iex
+    • Start (privat):     irm https://raw.githubusercontent.com/oysaru/WinTweak/main/WinTweak.ps1 -Headers @{Authorization='token DEIN-TOKEN'} | iex
+    • Login:  Passwort wird nur als PBKDF2-Hash (SHA-256, 150.000 Runden, Salt) gespeichert.
+    • Alle Registry-Änderungen werden gesichert (%LOCALAPPDATA%\WinTweak) und sind umkehrbar.
+#>
+
+$WinTweakMain = {
+# Optional: eigenes Hintergrundbild (Dateipfad oder https-Link). Leer = animierte Sturmszene.
+$BackgroundImage = ''
+
+# Windows-Funktionen (einmal kompiliert): Konsole, Fensterecken, Speicher freigeben
+try {
+    Add-Type -Name WT -Namespace Native -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+[DllImport("user32.dll")]   public static extern bool ShowWindow(System.IntPtr hWnd, int nCmdShow);
+[DllImport("dwmapi.dll")]   public static extern int DwmSetWindowAttribute(System.IntPtr h, int a, ref int v, int s);
+[DllImport("psapi.dll")]    public static extern bool EmptyWorkingSet(System.IntPtr hProcess);
+'@
+} catch {}
+# Konsolenfenster nur ausblenden, wenn als Datei gestartet (nicht per irm | iex)
+if ($PSCommandPath) { try { [void][Native.WT]::ShowWindow([Native.WT]::GetConsoleWindow(), 0) } catch {} }
+Write-Host 'WinTweak läuft – dieses Fenster offen lassen, bis du das Programm schließt.' -ForegroundColor Cyan
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+
+$BackupDir  = Join-Path $env:LOCALAPPDATA 'WinTweak'
+$BackupFile = Join-Path $BackupDir 'backup.json'
+$State      = @{ RestoreDone = $false }
+$OS         = Get-CimInstance Win32_OperatingSystem
+$Build      = [int]$OS.BuildNumber
+$HighPerf   = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+$Balanced   = '381b4222-f694-41f0-9685-ff5bb260df2e'
+
+# ---------------------------------------------------------------- Hilfsfunktionen
+function Get-RegValue($Path, $Name) {
+    try { (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { $null }
+}
+
+function Set-RegValue($Path, $Name, $Value, $Type) {
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
+    New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+}
+
+function Get-FolderSize($Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+    $sum = (Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue |
+            Measure-Object -Property Length -Sum).Sum
+    return [double]$sum
+}
+
+function Clear-Folder($Path) {
+    $before = Get-FolderSize $Path
+    Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    return $before - (Get-FolderSize $Path)
+}
+
+function Get-ActiveScheme {
+    $out = (powercfg /getactivescheme) | Out-String
+    if ($out -match '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') { return $Matches[0] }
+    return $null
+}
+
+function Load-Backup {
+    $b = @{}
+    if (Test-Path $BackupFile) {
+        try {
+            $data = Get-Content $BackupFile -Raw | ConvertFrom-Json
+            foreach ($p in $data.PSObject.Properties) { $b[$p.Name] = $p.Value }
+        } catch {}
+    }
+    return $b
+}
+
+function Save-Backup($b) {
+    if (-not (Test-Path $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null }
+    $b | ConvertTo-Json -Depth 5 | Set-Content -Path $BackupFile -Encoding UTF8
+}
+
+# ---------------------------------------------------------------- Tweak-Definitionen
+# Kind 'Toggle' = an/aus, umkehrbar  ·  Kind 'Action' = einmalige Aktion
+function New-Tweak([hashtable]$h) {
+    $defaults = @{ Kind='Toggle'; Reg=@(); Apply=$null; Revert=$null; Test=$null; Recommended=$false; MinBuild=0
+                   Applied=$false; Toggle=$null; Badge=$null; BadgeText=$null }
+    foreach ($k in $defaults.Keys) { if (-not $h.ContainsKey($k)) { $h[$k] = $defaults[$k] } }
+    [pscustomobject]$h
+}
+
+$CDM = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+
+$Tweaks = @(
+    # ---------- Leistung
+    (New-Tweak @{ Id='PowerPlan'; Category='Leistung'; Title='Höchstleistung-Energieplan'
+        Desc='Aktiviert den Energieplan „Höchstleistung“. Mehr Tempo, aber höherer Stromverbrauch (für Laptops im Akkubetrieb nicht ideal).'
+        Test  = { (Get-ActiveScheme) -eq $HighPerf }
+        Apply = { param($backup)
+            if (-not $backup.ContainsKey('PowerScheme')) { $backup['PowerScheme'] = @{ Value = (Get-ActiveScheme) } }
+            if (-not (((powercfg /list) | Out-String) -match $HighPerf)) { powercfg -duplicatescheme $HighPerf $HighPerf | Out-Null }
+            powercfg /setactive $HighPerf
+            if ($LASTEXITCODE -ne 0) { throw 'Energieplan konnte nicht aktiviert werden.' } }
+        Revert = { param($backup)
+            $prev = $Balanced
+            if ($backup.ContainsKey('PowerScheme') -and $backup['PowerScheme'].Value) { $prev = $backup['PowerScheme'].Value }
+            powercfg /setactive $prev
+            $backup.Remove('PowerScheme') } })
+
+    (New-Tweak @{ Id='VisualFx'; Category='Leistung'; Title='Animationen reduzieren'
+        Desc='Schaltet Fenster- und Taskleisten-Animationen ab. Spürbar flotter auf älteren PCs (wirkt nach Neuanmeldung).'
+        Reg = @(
+            @{ Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'; Name='VisualFXSetting'; Value=3; Type='DWord' }
+            @{ Path='HKCU:\Control Panel\Desktop\WindowMetrics'; Name='MinAnimate'; Value='0'; Type='String'; Default='1' }
+            @{ Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name='TaskbarAnimations'; Value=0; Type='DWord'; Default=1 }
+        ) })
+
+    (New-Tweak @{ Id='StartupDelay'; Category='Leistung'; Title='Autostart-Verzögerung entfernen'; Recommended=$true
+        Desc='Autostart-Programme starten sofort nach der Anmeldung statt mit künstlicher Verzögerung.'
+        Reg = @( @{ Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize'; Name='StartupDelayInMSec'; Value=0; Type='DWord' } ) })
+
+    (New-Tweak @{ Id='MenuDelay'; Category='Leistung'; Title='Menüs schneller öffnen'; Recommended=$true
+        Desc='Verkürzt die Verzögerung beim Aufklappen von Untermenüs von 400 ms auf 100 ms.'
+        Reg = @( @{ Path='HKCU:\Control Panel\Desktop'; Name='MenuShowDelay'; Value='100'; Type='String'; Default='400' } ) })
+
+    (New-Tweak @{ Id='Hibernate'; Category='Leistung'; Title='Ruhezustand deaktivieren'
+        Desc='Löscht hiberfil.sys und gibt mehrere GB frei. Deaktiviert damit auch den Schnellstart.'
+        Test   = { (Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HibernateEnabled') -eq 0 }
+        Apply  = { param($backup) powercfg /hibernate off }
+        Revert = { param($backup) powercfg /hibernate on } })
+
+    # ---------- Datenschutz
+    (New-Tweak @{ Id='Telemetry'; Category='Datenschutz'; Title='Telemetrie minimieren'; Recommended=$true
+        Desc='Reduziert die an Microsoft gesendeten Diagnosedaten auf das Minimum, das die Windows-Edition erlaubt.'
+        Reg = @( @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'; Name='AllowTelemetry'; Value=0; Type='DWord' } ) })
+
+    (New-Tweak @{ Id='AdId'; Category='Datenschutz'; Title='Werbe-ID deaktivieren'; Recommended=$true
+        Desc='Apps können dich nicht mehr über die Werbe-ID für personalisierte Werbung verfolgen.'
+        Reg = @( @{ Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo'; Name='Enabled'; Value=0; Type='DWord'; Default=1 } ) })
+
+    (New-Tweak @{ Id='Tips'; Category='Datenschutz'; Title='Tipps, Vorschläge & Werbe-Apps aus'; Recommended=$true
+        Desc='Keine Vorschläge im Startmenü, keine „Tipps“ und keine automatisch installierten Werbe-Apps mehr.'
+        Reg = @(
+            @{ Path=$CDM; Name='SubscribedContent-338389Enabled'; Value=0; Type='DWord'; Default=1 }
+            @{ Path=$CDM; Name='SystemPaneSuggestionsEnabled';    Value=0; Type='DWord'; Default=1 }
+            @{ Path=$CDM; Name='SilentInstalledAppsEnabled';      Value=0; Type='DWord'; Default=1 }
+            @{ Path=$CDM; Name='SoftLandingEnabled';              Value=0; Type='DWord'; Default=1 }
+        ) })
+
+    (New-Tweak @{ Id='BingSearch'; Category='Datenschutz'; Title='Bing-Websuche im Startmenü aus'; Recommended=$true
+        Desc='Die Startmenü-Suche durchsucht nur noch deinen PC – schneller und ohne Webanfragen.'
+        Reg = @( @{ Path='HKCU:\Software\Policies\Microsoft\Windows\Explorer'; Name='DisableSearchBoxSuggestions'; Value=1; Type='DWord' } ) })
+
+    (New-Tweak @{ Id='Activity'; Category='Datenschutz'; Title='Aktivitätsverlauf nicht senden'; Recommended=$true
+        Desc='Verhindert, dass Windows deinen Aktivitätsverlauf (geöffnete Apps & Dateien) veröffentlicht.'
+        Reg = @( @{ Path='HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name='PublishUserActivities'; Value=0; Type='DWord' } ) })
+
+    # ---------- Oberfläche
+    (New-Tweak @{ Id='FileExt'; Category='Oberfläche'; Title='Dateiendungen anzeigen'; Recommended=$true
+        Desc='Zeigt Endungen wie .exe oder .pdf im Explorer an – praktisch und schützt vor getarnten Dateien.'
+        Reg = @( @{ Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name='HideFileExt'; Value=0; Type='DWord'; Default=1 } ) })
+
+    (New-Tweak @{ Id='ThisPC'; Category='Oberfläche'; Title='Explorer öffnet „Dieser PC“'
+        Desc='Der Datei-Explorer startet mit deinen Laufwerken statt mit „Start/Schnellzugriff“.'
+        Reg = @( @{ Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name='LaunchTo'; Value=1; Type='DWord'; Default=2 } ) })
+
+    (New-Tweak @{ Id='ClassicMenu'; Category='Oberfläche'; Title='Klassisches Rechtsklick-Menü'; MinBuild=22000
+        Desc='Windows 11: Zeigt sofort das vollständige Kontextmenü ohne „Weitere Optionen anzeigen“ (Explorer neu starten).'
+        Test   = { Test-Path -LiteralPath 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32' }
+        Apply  = { param($backup)
+            $k = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
+            New-Item -Path $k -Force | Out-Null
+            Set-ItemProperty -LiteralPath $k -Name '(default)' -Value '' }
+        Revert = { param($backup)
+            Remove-Item -LiteralPath 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}' -Recurse -Force -ErrorAction SilentlyContinue } })
+
+    # ---------- Gaming
+    (New-Tweak @{ Id='GameDVR'; Category='Gaming'; Title='Hintergrundaufnahme (Game DVR) aus'; Recommended=$true
+        Desc='Die Xbox Game Bar nimmt nicht mehr dauerhaft im Hintergrund auf – kann FPS-Einbrüche verhindern.'
+        Reg = @(
+            @{ Path='HKCU:\System\GameConfigStore'; Name='GameDVR_Enabled'; Value=0; Type='DWord'; Default=1 }
+            @{ Path='HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR'; Name='AppCaptureEnabled'; Value=0; Type='DWord' }
+        ) })
+
+    (New-Tweak @{ Id='MouseAccel'; Category='Gaming'; Title='Mausbeschleunigung aus'
+        Desc='Deaktiviert „Zeigerbeschleunigung verbessern“ für präzisere, gleichmäßige Mausbewegungen.'
+        Reg = @(
+            @{ Path='HKCU:\Control Panel\Mouse'; Name='MouseSpeed';      Value='0'; Type='String'; Default='1' }
+            @{ Path='HKCU:\Control Panel\Mouse'; Name='MouseThreshold1'; Value='0'; Type='String'; Default='6' }
+            @{ Path='HKCU:\Control Panel\Mouse'; Name='MouseThreshold2'; Value='0'; Type='String'; Default='10' }
+        ) })
+
+    # ---------- Bereinigung (einmalige Aktionen)
+    (New-Tweak @{ Id='Temp'; Category='Bereinigung'; Kind='Action'; Title='Temporäre Dateien löschen'; Recommended=$true
+        Desc='Leert den Benutzer- und Windows-Temp-Ordner. Gesperrte Dateien werden übersprungen.'
+        Apply = { param($backup)
+            $freed = 0
+            foreach ($p in @($env:TEMP, "$env:SystemRoot\Temp")) { $freed += Clear-Folder $p }
+            Write-Log ('   {0:N1} MB freigegeben' -f ($freed / 1MB)) } })
+
+    (New-Tweak @{ Id='UpdateCache'; Category='Bereinigung'; Kind='Action'; Title='Windows-Update-Cache leeren'
+        Desc='Löscht bereits installierte Update-Downloads. Hilft auch bei hängenden Updates.'
+        Apply = { param($backup)
+            Stop-Service -Name wuauserv, bits -Force -ErrorAction SilentlyContinue
+            $freed = Clear-Folder "$env:SystemRoot\SoftwareDistribution\Download"
+            Start-Service -Name wuauserv, bits -ErrorAction SilentlyContinue
+            Write-Log ('   {0:N1} MB freigegeben' -f ($freed / 1MB)) } })
+
+    (New-Tweak @{ Id='RecycleBin'; Category='Bereinigung'; Kind='Action'; Title='Papierkorb leeren'
+        Desc='Löscht den Inhalt des Papierkorbs endgültig.'
+        Apply = { param($backup) Clear-RecycleBin -Force -ErrorAction SilentlyContinue } })
+
+    (New-Tweak @{ Id='Dns'; Category='Bereinigung'; Kind='Action'; Title='DNS-Cache leeren'; Recommended=$true
+        Desc='Behebt Probleme, wenn Webseiten nach Server-Umzügen nicht mehr richtig laden.'
+        Apply = { param($backup)
+            try { Clear-DnsClientCache -ErrorAction Stop } catch { ipconfig /flushdns | Out-Null } } })
+) | Where-Object { $Build -ge $_.MinBuild }
+$Tweaks = @($Tweaks)
+
+# ---------------------------------------------------------------- Tweak-Logik
+function Test-Tweak($t) {
+    if ($t.Test) { return [bool](& $t.Test) }
+    foreach ($r in $t.Reg) {
+        $v = Get-RegValue $r.Path $r.Name
+        if ($null -eq $v -or "$v" -ne "$($r.Value)") { return $false }
+    }
+    return ($t.Reg.Count -gt 0)
+}
+
+function Invoke-Apply($t, $backup) {
+    foreach ($r in $t.Reg) {
+        $key = "$($r.Path)|$($r.Name)"
+        if (-not $backup.ContainsKey($key)) {
+            $cur = Get-RegValue $r.Path $r.Name
+            $backup[$key] = @{ Existed = ($null -ne $cur); Value = $cur; Type = $r.Type }
+        }
+        Set-RegValue $r.Path $r.Name $r.Value $r.Type
+    }
+    if ($t.Apply) { & $t.Apply $backup }
+}
+
+function Invoke-Revert($t, $backup) {
+    foreach ($r in $t.Reg) {
+        $key = "$($r.Path)|$($r.Name)"
+        $e = $backup[$key]
+        if ($e -and $e.Existed)              { Set-RegValue $r.Path $r.Name $e.Value $e.Type }
+        elseif (-not $e -and $r.ContainsKey('Default')) { Set-RegValue $r.Path $r.Name $r.Default $r.Type }
+        else { Remove-ItemProperty -LiteralPath $r.Path -Name $r.Name -ErrorAction SilentlyContinue }
+        $backup.Remove($key)
+    }
+    if ($t.Revert) { & $t.Revert $backup }
+}
+
+# ---------------------------------------------------------------- Login / Konto
+# Optional: Zugangsdaten fest im Skript hinterlegen (gilt dann auf jedem PC).
+# Leer lassen = beim ersten Start wird auf diesem PC ein Konto angelegt.
+# Werte findest du nach dem ersten Anlegen in %LOCALAPPDATA%\WinTweak\account.json
+$LoginUser = ''
+$LoginSalt = ''
+$LoginHash = ''
+
+$AccountFile = Join-Path $BackupDir 'account.json'
+$SessionFile = Join-Path $BackupDir 'session.dat'
+$Iterations  = 150000
+$Login       = @{ Fails = 0; LockedUntil = [datetime]::MinValue; Mode = 'login' }
+
+function New-PasswordHash([string]$Password, [string]$SaltB64) {
+    if (-not $SaltB64) {
+        $salt = New-Object byte[] 16
+        [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($salt)
+        $SaltB64 = [Convert]::ToBase64String($salt)
+    }
+    $kdf = New-Object Security.Cryptography.Rfc2898DeriveBytes($Password, [Convert]::FromBase64String($SaltB64),
+                                                              $Iterations, [Security.Cryptography.HashAlgorithmName]::SHA256)
+    $hash = [Convert]::ToBase64String($kdf.GetBytes(32))
+    $kdf.Dispose()
+    return @{ Salt = $SaltB64; Hash = $hash }
+}
+
+function Test-Equal([string]$a, [string]$b) {           # Vergleich in konstanter Zeit
+    if ($a.Length -ne $b.Length) { return $false }
+    $diff = 0
+    for ($i = 0; $i -lt $a.Length; $i++) { $diff = $diff -bor ([int][char]$a[$i] -bxor [int][char]$b[$i]) }
+    return ($diff -eq 0)
+}
+
+function Get-Account {
+    if ($LoginUser -and $LoginSalt -and $LoginHash) { return @{ User = $LoginUser; Salt = $LoginSalt; Hash = $LoginHash } }
+    if (Test-Path $AccountFile) {
+        try { $a = Get-Content $AccountFile -Raw | ConvertFrom-Json; return @{ User = $a.User; Salt = $a.Salt; Hash = $a.Hash } } catch {}
+    }
+    return $null
+}
+
+function Save-Account($user, $pw) {
+    if (-not (Test-Path $BackupDir)) { New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null }
+    $h = New-PasswordHash $pw
+    @{ User = $user; Salt = $h.Salt; Hash = $h.Hash } | ConvertTo-Json | Set-Content -Path $AccountFile -Encoding UTF8
+}
+
+function Save-Session($acc) {
+    $expires = (Get-Date).AddDays(30).Ticks
+    $plain = "$($acc.User)|$expires|$($acc.Hash.Substring(0,12))"
+    # DPAPI: nur dein Windows-Benutzerkonto auf diesem PC kann die Datei entschlüsseln
+    ConvertTo-SecureString $plain -AsPlainText -Force | ConvertFrom-SecureString | Set-Content -Path $SessionFile
+}
+
+function Test-Session($acc) {
+    if (-not $acc -or -not (Test-Path $SessionFile)) { return $false }
+    try {
+        $ss   = Get-Content $SessionFile -Raw | ConvertTo-SecureString
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)
+        $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        $p = $plain.Split('|')
+        return ($p[0] -eq $acc.User -and [long]$p[1] -gt (Get-Date).Ticks -and $p[2] -eq $acc.Hash.Substring(0,12))
+    } catch { return $false }
+}
+
+# ---------------------------------------------------------------- Oberfläche (XAML)
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="WinTweak" Width="1180" Height="720" MinWidth="1020" MinHeight="620"
+        WindowStartupLocation="CenterScreen" WindowStyle="None" ResizeMode="CanResize"
+        Background="#0B0B0D" FontFamily="Segoe UI Variable Display, Segoe UI" Foreground="#E8E8EE">
+  <WindowChrome.WindowChrome>
+    <WindowChrome CaptionHeight="0" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" UseAeroCaptionButtons="False"/>
+  </WindowChrome.WindowChrome>
+
+  <Window.Resources>
+    <SolidColorBrush x:Key="Accent" Color="#D2655F"/>
+
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="6"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Track x:Name="PART_Track" IsDirectionReversed="True">
+              <Track.Thumb>
+                <Thumb>
+                  <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb"><Border CornerRadius="3" Background="#33FFFFFF"/></ControlTemplate>
+                  </Thumb.Template>
+                </Thumb>
+              </Track.Thumb>
+            </Track>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="ProgressBar">
+      <Setter Property="Height" Value="4"/>
+      <Setter Property="Foreground" Value="#D2655F"/>
+      <Setter Property="Maximum" Value="100"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ProgressBar">
+            <Grid>
+              <Border x:Name="PART_Track" CornerRadius="2" Background="#22FFFFFF"/>
+              <Border x:Name="PART_Indicator" CornerRadius="2" Background="{TemplateBinding Foreground}" HorizontalAlignment="Left"/>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="Glass" TargetType="Border">
+      <Setter Property="Background" Value="#B8111115"/>
+      <Setter Property="BorderBrush" Value="#1CFFFFFF"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="Padding" Value="20"/>
+    </Style>
+
+    <Style x:Key="Input" TargetType="TextBox">
+      <Setter Property="Foreground" Value="#E8E8EE"/>
+      <Setter Property="CaretBrush" Value="#E8E8EE"/>
+      <Setter Property="FontSize" Value="13.5"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="Bd" Height="44" CornerRadius="8" Background="#0E0E11" BorderBrush="#1E1E23" BorderThickness="1" Padding="12,0">
+              <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#8AD2655F"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="PwInput" TargetType="PasswordBox">
+      <Setter Property="Foreground" Value="#E8E8EE"/>
+      <Setter Property="CaretBrush" Value="#E8E8EE"/>
+      <Setter Property="FontSize" Value="13.5"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="PasswordBox">
+            <Border x:Name="Bd" Height="44" CornerRadius="8" Background="#0E0E11" BorderBrush="#1E1E23" BorderThickness="1" Padding="12,0">
+              <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#8AD2655F"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Placeholder" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#55555F"/>
+      <Setter Property="FontSize" Value="13.5"/>
+      <Setter Property="Margin" Value="15,0,0,0"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="IsHitTestVisible" Value="False"/>
+    </Style>
+
+    <Style x:Key="SmallCheck" TargetType="CheckBox">
+      <Setter Property="Foreground" Value="#7A7A86"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <StackPanel Orientation="Horizontal" Background="Transparent">
+              <Border x:Name="Box" Width="18" Height="18" CornerRadius="4" Background="#121215" BorderBrush="#2A2A30" BorderThickness="1">
+                <TextBlock x:Name="Mark" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="10" Foreground="White"
+                           HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Hidden"/>
+              </Border>
+              <ContentPresenter Margin="10,0,0,0" VerticalAlignment="Center"/>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Box" Property="Background" Value="#D2655F"/>
+                <Setter TargetName="Box" Property="BorderBrush" Value="#D2655F"/>
+                <Setter TargetName="Mark" Property="Visibility" Value="Visible"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="ToggleSwitch" TargetType="CheckBox">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <Grid Width="44" Height="24" Background="Transparent">
+              <Border CornerRadius="12">
+                <Border.Background><SolidColorBrush x:Name="TrackBrush" Color="#26262C"/></Border.Background>
+              </Border>
+              <Ellipse x:Name="Knob" Width="18" Height="18" Fill="#8A8A96" HorizontalAlignment="Left" Margin="3,0,0,0">
+                <Ellipse.RenderTransform><TranslateTransform x:Name="Tx" X="0"/></Ellipse.RenderTransform>
+              </Ellipse>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Trigger.EnterActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetName="Tx" Storyboard.TargetProperty="X" To="20" Duration="0:0:0.16"/>
+                      <ColorAnimation Storyboard.TargetName="TrackBrush" Storyboard.TargetProperty="Color" To="#D2655F" Duration="0:0:0.16"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.EnterActions>
+                <Trigger.ExitActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetName="Tx" Storyboard.TargetProperty="X" To="0" Duration="0:0:0.16"/>
+                      <ColorAnimation Storyboard.TargetName="TrackBrush" Storyboard.TargetProperty="Color" To="#26262C" Duration="0:0:0.16"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.ExitActions>
+                <Setter TargetName="Knob" Property="Fill" Value="White"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="Btn" TargetType="Button">
+      <Setter Property="Foreground" Value="#E8E8EE"/>
+      <Setter Property="Background" Value="#1C1C21"/>
+      <Setter Property="Padding" Value="16,10"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="10" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Opacity" Value="0.85"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Opacity" Value="0.7"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Opacity" Value="0.4"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="PrimaryBtn" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Background">
+        <Setter.Value>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#D96B63" Offset="0"/><GradientStop Color="#A8445A" Offset="1"/>
+          </LinearGradientBrush>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="IconBtn" TargetType="Button">
+      <Setter Property="Width" Value="54"/>
+      <Setter Property="Height" Value="54"/>
+      <Setter Property="Foreground" Value="#E8E8EE"/>
+      <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
+      <Setter Property="FontSize" Value="16"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" CornerRadius="10" Background="#111114" BorderBrush="#26262C" BorderThickness="1">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#D2655F"/>
+                <Setter TargetName="Bd" Property="Background" Value="#17171B"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Opacity" Value="0.7"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Opacity" Value="0.4"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="LinkBtn" TargetType="Button">
+      <Setter Property="Foreground" Value="#5E5E6A"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <ContentPresenter x:Name="Cp" Margin="0,2"/>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="#C8C8D0"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="ChromeBtn" TargetType="Button">
+      <Setter Property="Foreground" Value="#8A8A96"/>
+      <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
+      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="Width" Value="46"/>
+      <Setter Property="Height" Value="34"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="Transparent" CornerRadius="6">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#33FFFFFF"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="NavBtn" TargetType="RadioButton">
+      <Setter Property="Foreground" Value="#8A8A96"/>
+      <Setter Property="FontSize" Value="13.5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="0,2"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="Bd" Background="Transparent" CornerRadius="8" Padding="14,10">
+              <Grid>
+                <Border x:Name="Bar" Width="3" Height="16" CornerRadius="2" Background="#D2655F"
+                        HorizontalAlignment="Left" Margin="-14,0,0,0" Visibility="Hidden"/>
+                <ContentPresenter VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#131317"/></Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#1A1A1F"/>
+                <Setter TargetName="Bar" Property="Visibility" Value="Visible"/>
+                <Setter Property="Foreground" Value="White"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- Logo -->
+    <LinearGradientBrush x:Key="LogoBrush" StartPoint="0,0" EndPoint="1,1">
+      <GradientStop Color="#E07A6E" Offset="0"/><GradientStop Color="#A8445A" Offset="1"/>
+    </LinearGradientBrush>
+    <Storyboard x:Key="ArtStory" Timeline.DesiredFrameRate="24">
+                  <DoubleAnimationUsingKeyFrames Storyboard.TargetName="BoltGroup" Storyboard.TargetProperty="Opacity" Duration="0:0:8" RepeatBehavior="Forever">
+                    <DiscreteDoubleKeyFrame KeyTime="0:0:0" Value="0"/>
+                    <DiscreteDoubleKeyFrame KeyTime="0:0:5" Value="1"/>
+                    <DiscreteDoubleKeyFrame KeyTime="0:0:5.08" Value="0.15"/>
+                    <DiscreteDoubleKeyFrame KeyTime="0:0:5.18" Value="1"/>
+                    <LinearDoubleKeyFrame KeyTime="0:0:5.9" Value="0"/>
+                  </DoubleAnimationUsingKeyFrames>
+                  <DoubleAnimationUsingKeyFrames Storyboard.TargetName="Flash" Storyboard.TargetProperty="Opacity" Duration="0:0:8" RepeatBehavior="Forever">
+                    <DiscreteDoubleKeyFrame KeyTime="0:0:0" Value="0"/>
+                    <DiscreteDoubleKeyFrame KeyTime="0:0:5" Value="0.10"/>
+                    <DiscreteDoubleKeyFrame KeyTime="0:0:5.08" Value="0"/>
+                    <DiscreteDoubleKeyFrame KeyTime="0:0:5.18" Value="0.07"/>
+                    <LinearDoubleKeyFrame KeyTime="0:0:5.6" Value="0"/>
+                  </DoubleAnimationUsingKeyFrames>
+                  <DoubleAnimation Storyboard.TargetName="W1" Storyboard.TargetProperty="X" From="-25" To="25" Duration="0:0:7" AutoReverse="True" RepeatBehavior="Forever">
+                    <DoubleAnimation.EasingFunction><SineEase EasingMode="EaseInOut"/></DoubleAnimation.EasingFunction>
+                  </DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="W2" Storyboard.TargetProperty="X" From="20" To="-20" Duration="0:0:5.5" AutoReverse="True" RepeatBehavior="Forever">
+                    <DoubleAnimation.EasingFunction><SineEase EasingMode="EaseInOut"/></DoubleAnimation.EasingFunction>
+                  </DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="W3" Storyboard.TargetProperty="X" From="-15" To="15" Duration="0:0:4.5" AutoReverse="True" RepeatBehavior="Forever">
+                    <DoubleAnimation.EasingFunction><SineEase EasingMode="EaseInOut"/></DoubleAnimation.EasingFunction>
+                  </DoubleAnimation>
+                  <DoubleAnimation Storyboard.TargetName="Glows" Storyboard.TargetProperty="Opacity" From="0.7" To="1" Duration="0:0:6" AutoReverse="True" RepeatBehavior="Forever"/>
+                </Storyboard>
+  </Window.Resources>
+
+  <Grid Name="Root">
+    <!-- ===================== Kunst-Hintergrund ===================== -->
+    <Grid Name="ArtHost" ClipToBounds="True">
+      <Viewbox Name="ArtView" Stretch="UniformToFill">
+        <Canvas Name="Art" Width="1200" Height="720">
+          <Rectangle Width="1200" Height="720">
+            <Rectangle.Fill>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Color="#14122C" Offset="0"/><GradientStop Color="#221636" Offset="0.45"/>
+                <GradientStop Color="#2A1630" Offset="0.7"/><GradientStop Color="#0D0A15" Offset="1"/>
+              </LinearGradientBrush>
+            </Rectangle.Fill>
+          </Rectangle>
+          <Canvas Name="Stars"><Canvas.CacheMode><BitmapCache/></Canvas.CacheMode></Canvas>
+          <Canvas Name="Glows">
+            <Canvas.CacheMode><BitmapCache/></Canvas.CacheMode>
+            <Ellipse Canvas.Left="420" Canvas.Top="-40" Width="760" Height="420">
+              <Ellipse.Fill><RadialGradientBrush><GradientStop Color="#664A5BC8" Offset="0"/><GradientStop Color="#004A5BC8" Offset="1"/></RadialGradientBrush></Ellipse.Fill>
+            </Ellipse>
+            <Ellipse Canvas.Left="500" Canvas.Top="150" Width="620" Height="380">
+              <Ellipse.Fill><RadialGradientBrush><GradientStop Color="#70C04A5E" Offset="0"/><GradientStop Color="#00C04A5E" Offset="1"/></RadialGradientBrush></Ellipse.Fill>
+            </Ellipse>
+            <Ellipse Canvas.Left="820" Canvas.Top="220" Width="520" Height="360">
+              <Ellipse.Fill><RadialGradientBrush><GradientStop Color="#55D06A6A" Offset="0"/><GradientStop Color="#00D06A6A" Offset="1"/></RadialGradientBrush></Ellipse.Fill>
+            </Ellipse>
+            <Ellipse Canvas.Left="360" Canvas.Top="300" Width="480" Height="300">
+              <Ellipse.Fill><RadialGradientBrush><GradientStop Color="#50823A6E" Offset="0"/><GradientStop Color="#00823A6E" Offset="1"/></RadialGradientBrush></Ellipse.Fill>
+            </Ellipse>
+            <Path Data="M420,250 C520,200 600,300 720,240 S900,180 1000,260" Stroke="#40E07A86" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+            <Path Data="M480,330 C580,290 680,370 800,320 S980,280 1120,340" Stroke="#30A4B4FF" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+            <Path Data="M600,140 C680,110 760,170 860,130 S1020,100 1120,150" Stroke="#35E07A86" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+            <Path Data="M450,410 C560,380 650,440 760,400 S940,360 1080,420" Stroke="#30E07A86" StrokeThickness="2.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+          </Canvas>
+          <Canvas Name="BoltGroup" Opacity="0">
+<Ellipse Canvas.Left="780" Canvas.Top="-80" Width="420" Height="420">
+            <Ellipse.Fill><RadialGradientBrush><GradientStop Color="#886F86E0" Offset="0"/><GradientStop Color="#006F86E0" Offset="1"/></RadialGradientBrush></Ellipse.Fill>
+          </Ellipse>
+            <Path Stroke="#339DB4FF" StrokeThickness="16" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M1010,0 L985,60 L1000,70 L955,140 L972,150 L925,230 L940,238 L885,330 M972,150 L1010,190 L1000,200 L1040,250 M955,140 L920,170 L928,178 L900,205"/>
+            <Path Stroke="#F4EEFF" StrokeThickness="3.5" StrokeLineJoin="Round" Data="M1010,0 L985,60 L1000,70 L955,140 L972,150 L925,230 L940,238 L885,330 M972,150 L1010,190 L1000,200 L1040,250 M955,140 L920,170 L928,178 L900,205"/>
+          </Canvas>
+          <Path Fill="#15111F" Opacity="0.95"
+                Data="M300,470 C420,420 500,440 560,400 C620,360 700,410 760,390 C840,360 920,420 1000,400 C1080,380 1160,430 1240,410 L1240,600 L300,600 Z"/>
+          <Path Stroke="#40E07A7A" StrokeThickness="2"
+                Data="M-60,520 C150,480 260,560 400,510 C540,460 640,540 800,500 C950,460 1060,530 1260,490 L1260,760 L-60,760 Z">
+            <Path.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#2B2550" Offset="0"/><GradientStop Color="#16132C" Offset="1"/></LinearGradientBrush></Path.Fill>
+            <Path.RenderTransform><TranslateTransform x:Name="W1"/></Path.RenderTransform>
+            <Path.CacheMode><BitmapCache/></Path.CacheMode>
+          </Path>
+          <Path Stroke="#55E07A7A" StrokeThickness="2"
+                Data="M-60,580 C100,540 220,620 380,575 C520,535 620,610 780,565 C930,520 1040,600 1260,555 L1260,760 L-60,760 Z">
+            <Path.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#45264A" Offset="0"/><GradientStop Color="#1B1330" Offset="1"/></LinearGradientBrush></Path.Fill>
+            <Path.RenderTransform><TranslateTransform x:Name="W2"/></Path.RenderTransform>
+            <Path.CacheMode><BitmapCache/></Path.CacheMode>
+          </Path>
+          <Path Stroke="#66E58080" StrokeThickness="2"
+                Data="M-60,640 C90,610 200,680 360,645 C500,615 640,690 800,650 C960,610 1080,680 1260,640 L1260,760 L-60,760 Z">
+            <Path.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#552440" Offset="0"/><GradientStop Color="#120E1C" Offset="1"/></LinearGradientBrush></Path.Fill>
+            <Path.RenderTransform><TranslateTransform x:Name="W3"/></Path.RenderTransform>
+            <Path.CacheMode><BitmapCache/></Path.CacheMode>
+          </Path>
+          <Path Fill="#0B0A10" Data="M880,740 C910,690 955,660 1000,672 C1040,640 1092,650 1120,690 C1160,668 1205,690 1240,740 Z"/>
+          <Path Fill="#0B0A10" Data="M560,740 C590,702 630,690 660,706 C690,682 740,692 760,740 Z"/>
+          <Rectangle Name="Flash" Width="1200" Height="720" Fill="#CFD8FF" Opacity="0" IsHitTestVisible="False"/>
+        </Canvas>
+      </Viewbox>
+    </Grid>
+
+    <!-- ===================== Login ===================== -->
+    <Grid Name="LoginView">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="370"/>
+        <ColumnDefinition Width="160"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <Border Grid.Column="0" Background="#F40B0B0D"/>
+      <Border Grid.Column="1">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+            <GradientStop Color="#F40B0B0D" Offset="0"/><GradientStop Color="#000B0B0D" Offset="1"/>
+          </LinearGradientBrush>
+        </Border.Background>
+      </Border>
+
+      <Grid Grid.Column="0" Margin="44,56,44,34">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel HorizontalAlignment="Center">
+          <Viewbox Height="92">
+            <Grid Width="80" Height="80">
+              <Ellipse Fill="#14D2655F"/>
+              <Path Fill="{StaticResource LogoBrush}" Stretch="Uniform" Margin="18"
+                    Data="M30,0 L6,38 L24,38 L16,64 L44,22 L26,22 L36,0 Z"/>
+            </Grid>
+          </Viewbox>
+          <TextBlock Text="WinTweak" FontSize="22" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,14,0,0"/>
+          <TextBlock Name="LoginSub" Text="Melde dich an, um fortzufahren" FontSize="12.5" Foreground="#6E6E7A" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+        </StackPanel>
+
+        <StackPanel Grid.Row="2" Name="LoginForm">
+          <StackPanel.RenderTransform><TranslateTransform x:Name="FormShake"/></StackPanel.RenderTransform>
+          <Grid Margin="0,0,0,10">
+            <TextBox Name="UserBox" Style="{StaticResource Input}"/>
+            <TextBlock Name="UserPh" Style="{StaticResource Placeholder}" Text="Benutzername"/>
+          </Grid>
+          <Grid Margin="0,0,0,10">
+            <PasswordBox Name="PassBox" Style="{StaticResource PwInput}"/>
+            <TextBlock Name="PassPh" Style="{StaticResource Placeholder}" Text="Passwort"/>
+          </Grid>
+          <Grid Name="Pass2Row" Margin="0,0,0,10" Visibility="Collapsed">
+            <PasswordBox Name="Pass2Box" Style="{StaticResource PwInput}"/>
+            <TextBlock Name="Pass2Ph" Style="{StaticResource Placeholder}" Text="Passwort wiederholen"/>
+          </Grid>
+          <CheckBox Name="RememberCheck" Style="{StaticResource SmallCheck}" Content="Angemeldet bleiben" Margin="2,4,0,0"/>
+          <TextBlock Name="LoginError" Foreground="#E58080" FontSize="12.5" TextWrapping="Wrap" Margin="2,12,0,0" Visibility="Collapsed"/>
+        </StackPanel>
+
+        <Button Grid.Row="4" Name="LoginBtn" Style="{StaticResource IconBtn}" Content="&#xE8AD;" HorizontalAlignment="Center" ToolTip="Anmelden"/>
+        <StackPanel Grid.Row="5" Margin="0,24,0,0">
+          <Button Name="ForgotLink" Style="{StaticResource LinkBtn}" Content="Passwort vergessen?"/>
+          <TextBlock Name="LoginInfo" FontSize="11.5" Foreground="#44444E" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+        </StackPanel>
+      </Grid>
+    </Grid>
+
+    <!-- ===================== Hauptansicht ===================== -->
+    <Grid Name="MainView" Visibility="Collapsed" Opacity="0">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="250"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <Border Grid.Column="0" Background="#F40B0B0D"/>
+      <Border Grid.Column="1">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+            <GradientStop Color="#F40B0B0D" Offset="0"/><GradientStop Color="#C00B0B0F" Offset="0.35"/>
+            <GradientStop Color="#8C0B0B0F" Offset="1"/>
+          </LinearGradientBrush>
+        </Border.Background>
+      </Border>
+
+      <!-- Seitenleiste -->
+      <Grid Grid.Column="0" Margin="20,26,20,24">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Orientation="Horizontal" Margin="8,0,0,26">
+          <Viewbox Height="30">
+            <Path Fill="{StaticResource LogoBrush}" Data="M30,0 L6,38 L24,38 L16,64 L44,22 L26,22 L36,0 Z"/>
+          </Viewbox>
+          <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
+            <TextBlock Text="WinTweak" FontSize="16" FontWeight="SemiBold"/>
+            <TextBlock Name="UserLabel" FontSize="11.5" Foreground="#6E6E7A"/>
+          </StackPanel>
+        </StackPanel>
+        <StackPanel Grid.Row="1" Name="NavPanel"/>
+        <StackPanel Grid.Row="3">
+          <CheckBox Name="AnimCheck" Style="{StaticResource SmallCheck}" IsChecked="True" Margin="4,0,0,10" Content="Hintergrund-Animation"/>
+          <CheckBox Name="RestoreCheck" Style="{StaticResource SmallCheck}" IsChecked="True" Margin="4,0,0,14">
+            <TextBlock Text="Vorher Wiederherstellungspunkt" TextWrapping="Wrap"/>
+          </CheckBox>
+          <TextBlock Name="PendingText" FontSize="12.5" Foreground="#7A7A86" Margin="4,0,0,0" Text="Keine Änderungen ausstehend"/>
+          <ProgressBar Name="Progress" Height="3" Margin="4,10,4,0" Visibility="Hidden"/>
+          <Button Name="ApplyBtn" Style="{StaticResource PrimaryBtn}" Margin="0,12,0,0" Content="Änderungen übernehmen"/>
+          <Button Name="ExplorerLink" Style="{StaticResource LinkBtn}" Content="Explorer neu starten" Margin="0,16,0,0"/>
+          <Button Name="RestoreLink" Style="{StaticResource LinkBtn}" Content="Wiederherstellungspunkt erstellen"/>
+          <Button Name="LogoutLink" Style="{StaticResource LinkBtn}" Content="Abmelden"/>
+        </StackPanel>
+      </Grid>
+
+      <!-- Inhalt -->
+      <Grid Grid.Column="1" Margin="44,40,44,26">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel>
+          <TextBlock Name="PageTitle" FontSize="30" FontWeight="SemiBold"/>
+          <TextBlock Name="PageSub" FontSize="13" Foreground="#9A9AA6" Margin="0,6,0,0"/>
+        </StackPanel>
+
+        <Grid Name="PageHost" Grid.Row="1" Margin="0,26,0,0">
+          <Grid.RenderTransform><TranslateTransform x:Name="PageShift"/></Grid.RenderTransform>
+
+          <ScrollViewer Name="PageStart" VerticalScrollBarVisibility="Auto">
+            <StackPanel MaxWidth="900" HorizontalAlignment="Left">
+              <UniformGrid Columns="3">
+                <Border Style="{StaticResource Glass}" Margin="0,0,12,0">
+                  <StackPanel>
+                    <TextBlock Text="PROZESSOR" FontSize="11" FontWeight="SemiBold" Foreground="#7A7A86"/>
+                    <TextBlock Name="CpuText" Text="–" FontSize="26" FontWeight="SemiBold" Margin="0,8,0,0"/>
+                    <ProgressBar Name="CpuBar" Margin="0,14,0,0"/>
+                  </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Glass}" Margin="6,0,6,0">
+                  <StackPanel>
+                    <TextBlock Text="ARBEITSSPEICHER" FontSize="11" FontWeight="SemiBold" Foreground="#7A7A86"/>
+                    <TextBlock Name="RamText" Text="–" FontSize="26" FontWeight="SemiBold" Margin="0,8,0,0"/>
+                    <ProgressBar Name="RamBar" Margin="0,14,0,0"/>
+                  </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Glass}" Margin="12,0,0,0">
+                  <StackPanel>
+                    <TextBlock Name="DiskLabel" Text="LAUFWERK" FontSize="11" FontWeight="SemiBold" Foreground="#7A7A86"/>
+                    <TextBlock Name="DiskText" Text="–" FontSize="26" FontWeight="SemiBold" Margin="0,8,0,0"/>
+                    <ProgressBar Name="DiskBar" Margin="0,14,0,0"/>
+                  </StackPanel>
+                </Border>
+              </UniformGrid>
+              <Border Style="{StaticResource Glass}" Margin="0,16,0,0" Padding="24">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center">
+                    <TextBlock Name="ActiveText" FontSize="18" FontWeight="SemiBold"/>
+                    <TextBlock Text="Wähle links eine Kategorie oder übernimm direkt die empfohlenen Einstellungen."
+                               Foreground="#9A9AA6" FontSize="13" TextWrapping="Wrap" Margin="0,6,20,0"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Name="RecBtn" Style="{StaticResource PrimaryBtn}" Content="Empfohlene wählen" Margin="0,0,10,0"/>
+                    <Button Name="NoneBtn" Style="{StaticResource Btn}" Content="Alle aus"/>
+                  </StackPanel>
+                </Grid>
+              </Border>
+              <Border Style="{StaticResource Glass}" Margin="0,16,0,0">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock Text="&#xE83D;" FontFamily="Segoe MDL2 Assets" FontSize="18" Foreground="#D2655F" VerticalAlignment="Top" Margin="0,2,16,0"/>
+                  <StackPanel>
+                    <TextBlock Text="Alles umkehrbar" FontSize="14" FontWeight="SemiBold"/>
+                    <TextBlock Foreground="#9A9AA6" FontSize="12.5" TextWrapping="Wrap" MaxWidth="640" Margin="0,4,0,0"
+                               Text="Jede Registry-Änderung wird vorher gesichert und lässt sich per Schalter zurücksetzen. Nur die Bereinigungs-Aktionen sind endgültig."/>
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
+
+          <Border Name="PageLog" Style="{StaticResource Glass}" Visibility="Collapsed">
+            <TextBox Name="LogBox" IsReadOnly="True" Background="Transparent" BorderThickness="0" Foreground="#A8A8B4"
+                     FontFamily="Consolas" FontSize="12.5" TextWrapping="Wrap"
+                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"/>
+          </Border>
+        </Grid>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,16,0,0">
+          <Ellipse Width="6" Height="6" Fill="#D2655F" VerticalAlignment="Center"/>
+          <TextBlock Name="StatusText" Margin="10,0,0,0" FontSize="12" Foreground="#8A8A96" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+      </Grid>
+    </Grid>
+
+    <!-- Fenster-Knöpfe -->
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,8,8,0">
+      <Button Name="MinBtn" Style="{StaticResource ChromeBtn}" Content="&#xE921;"/>
+      <Button Name="CloseBtn" Style="{StaticResource ChromeBtn}" Content="&#xE8BB;"/>
+    </StackPanel>
+  </Grid>
+</Window>
+'@
+
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+foreach ($n in 'ArtHost','ArtView','Stars','LoginView','MainView','LoginSub','LoginForm','FormShake','UserBox','UserPh',
+               'PassBox','PassPh','Pass2Row','Pass2Box','Pass2Ph','RememberCheck','LoginError','LoginBtn','ForgotLink','LoginInfo',
+               'UserLabel','NavPanel','AnimCheck','RestoreCheck','Art','PendingText','Progress','ApplyBtn','ExplorerLink','RestoreLink','LogoutLink',
+               'PageTitle','PageSub','PageHost','PageShift','PageStart','PageLog','LogBox','StatusText',
+               'CpuText','CpuBar','RamText','RamBar','DiskLabel','DiskText','DiskBar','ActiveText','RecBtn','NoneBtn','MinBtn','CloseBtn') {
+    Set-Variable -Name $n -Value $window.FindName($n)
+}
+
+$BrushConv = New-Object Windows.Media.BrushConverter
+function Brush($hex) { $BrushConv.ConvertFromString($hex) }
+function Update-UI { $window.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::Background) }
+
+function Start-Anim($target, $prop, $from, $to, $ms, $onDone) {
+    $a = New-Object Windows.Media.Animation.DoubleAnimation
+    if ($null -ne $from) { $a.From = $from }
+    $a.To = $to
+    $a.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds($ms))
+    $e = New-Object Windows.Media.Animation.CubicEase; $e.EasingMode = 'EaseOut'; $a.EasingFunction = $e
+    if ($onDone) { $a.Add_Completed($onDone) }
+    $target.BeginAnimation($prop, $a)
+}
+
+function Write-Log($msg) {
+    $LogBox.AppendText("[$(Get-Date -Format 'HH:mm:ss')] $msg`r`n")
+    $LogBox.ScrollToEnd()
+    $StatusText.Text = $msg.Trim()
+    Update-UI
+}
+
+# ---------------------------------------------------------------- Hintergrund
+$rnd = New-Object Random 7
+for ($i = 0; $i -lt 80; $i++) {
+    $e = New-Object Windows.Shapes.Ellipse
+    $s = 1 + $rnd.NextDouble() * 1.6
+    $e.Width = $s; $e.Height = $s; $e.Fill = Brush '#FFFFFF'; $e.Opacity = 0.25 + $rnd.NextDouble() * 0.6
+    [Windows.Controls.Canvas]::SetLeft($e, 330 + $rnd.NextDouble() * 870)
+    [Windows.Controls.Canvas]::SetTop($e, $rnd.NextDouble() * 260)
+    [void]$Stars.Children.Add($e)
+}
+if ($BackgroundImage) {
+    try {
+        $bmp = New-Object Windows.Media.Imaging.BitmapImage
+        $bmp.BeginInit(); $bmp.UriSource = [Uri]$BackgroundImage; $bmp.CacheOption = 'OnLoad'; $bmp.EndInit()
+        $ib = New-Object Windows.Media.ImageBrush $bmp; $ib.Stretch = 'UniformToFill'
+        $ArtHost.Background = $ib; $ArtView.Visibility = 'Collapsed'
+    } catch {}
+}
+
+# Windows 11: abgerundete Ecken + dunkler Rahmen
+$window.Add_SourceInitialized({
+    try {
+        $hwnd = (New-Object Windows.Interop.WindowInteropHelper $window).Handle
+        $v = 2; [void][Native.WT]::DwmSetWindowAttribute($hwnd, 33, [ref]$v, 4)
+        $v = 1; [void][Native.WT]::DwmSetWindowAttribute($hwnd, 20, [ref]$v, 4)
+    } catch {}
+})
+
+# ---------------------------------------------------------------- Seiten & Navigation
+$ToggleStyle = $window.FindResource('ToggleSwitch')
+$NavStyle    = $window.FindResource('NavBtn')
+$Icons = @{ 'Leistung'=[char]0xE945; 'Datenschutz'=[char]0xE72E; 'Oberfläche'=[char]0xE771; 'Gaming'=[char]0xE7FC; 'Bereinigung'=[char]0xE74D }
+$CatSub = @{
+    'Leistung'    = 'Mehr Tempo für Start, Menüs und Energieverwaltung.'
+    'Datenschutz' = 'Weniger Daten an Microsoft, keine Werbung im System.'
+    'Oberfläche'  = 'Kleine Komfort-Verbesserungen für Explorer und Menüs.'
+    'Gaming'      = 'Weniger Störungen und präzisere Eingaben beim Spielen.'
+    'Bereinigung' = 'Einmalige Aufräum-Aktionen – werden beim Übernehmen ausgeführt.'
+}
+$Pages    = [ordered]@{ 'Start' = $PageStart }
+$PageInfo = @{ 'Start' = @{ Title = 'Übersicht'; Sub = 'Systemstatus und Schnellaktionen' }
+               'Log'   = @{ Title = 'Protokoll'; Sub = 'Alles, was WinTweak in dieser Sitzung getan hat' } }
+$CatPages = @()
+
+foreach ($cat in ($Tweaks | Select-Object -ExpandProperty Category -Unique)) {
+    $sv = New-Object Windows.Controls.ScrollViewer
+    $sv.VerticalScrollBarVisibility = 'Auto'; $sv.Visibility = 'Collapsed'
+    $list = New-Object Windows.Controls.StackPanel
+    $list.MaxWidth = 900; $list.HorizontalAlignment = 'Left'; $list.Margin = [Windows.Thickness]::new(0,0,12,0)
+    $sv.Content = $list
+    [void]$PageHost.Children.Add($sv)
+    $Pages[$cat] = $sv; $CatPages += $sv
+    $PageInfo[$cat] = @{ Title = $cat; Sub = $CatSub[$cat] }
+
+    foreach ($t in ($Tweaks | Where-Object Category -eq $cat)) {
+        $card = New-Object Windows.Controls.Border
+        $card.Background = Brush '#B8111115'; $card.BorderBrush = Brush '#1CFFFFFF'
+        $card.BorderThickness = [Windows.Thickness]::new(1)
+        $card.CornerRadius = [Windows.CornerRadius]::new(12)
+        $card.Padding = [Windows.Thickness]::new(20,16,20,16)
+        $card.Margin = [Windows.Thickness]::new(0,0,0,10)
+        $card.Add_MouseEnter({ $this.BorderBrush = Brush '#66D2655F' })
+        $card.Add_MouseLeave({ $this.BorderBrush = Brush '#1CFFFFFF' })
+
+        $grid = New-Object Windows.Controls.Grid
+        foreach ($w in @([Windows.GridLength]::new(1,[Windows.GridUnitType]::Star), [Windows.GridLength]::Auto, [Windows.GridLength]::Auto)) {
+            $cd = New-Object Windows.Controls.ColumnDefinition; $cd.Width = $w; [void]$grid.ColumnDefinitions.Add($cd)
+        }
+        $text  = New-Object Windows.Controls.StackPanel
+        $title = New-Object Windows.Controls.TextBlock
+        $title.FontSize = 14.5; $title.FontWeight = 'SemiBold'
+        [void]$title.Inlines.Add((New-Object Windows.Documents.Run $t.Title))
+        if ($t.Recommended) {
+            $r = New-Object Windows.Documents.Run '   EMPFOHLEN'
+            $r.FontSize = 10; $r.Foreground = Brush '#D2655F'
+            [void]$title.Inlines.Add($r)
+        }
+        $desc = New-Object Windows.Controls.TextBlock
+        $desc.Text = $t.Desc; $desc.FontSize = 12.5; $desc.Foreground = Brush '#9A9AA6'
+        $desc.TextWrapping = 'Wrap'; $desc.Margin = [Windows.Thickness]::new(0,5,24,0)
+        [void]$text.Children.Add($title); [void]$text.Children.Add($desc)
+
+        $badge = New-Object Windows.Controls.Border
+        $badge.CornerRadius = [Windows.CornerRadius]::new(6)
+        $badge.Padding = [Windows.Thickness]::new(9,3,9,3)
+        $badge.Margin = [Windows.Thickness]::new(0,0,18,0); $badge.VerticalAlignment = 'Center'
+        $btext = New-Object Windows.Controls.TextBlock
+        $btext.FontSize = 11; $btext.FontWeight = 'SemiBold'
+        $badge.Child = $btext
+        [Windows.Controls.Grid]::SetColumn($badge, 1)
+
+        $toggle = New-Object Windows.Controls.CheckBox
+        $toggle.Style = $ToggleStyle
+        $toggle.Add_Click({ Update-Pending })
+        [Windows.Controls.Grid]::SetColumn($toggle, 2)
+
+        [void]$grid.Children.Add($text); [void]$grid.Children.Add($badge); [void]$grid.Children.Add($toggle)
+        $card.Child = $grid
+        [void]$list.Children.Add($card)
+        $t.Toggle = $toggle; $t.Badge = $badge; $t.BadgeText = $btext
+    }
+}
+$Pages['Log'] = $PageLog
+
+function Show-Page($key) {
+    foreach ($k in @($Pages.Keys)) { $Pages[$k].Visibility = $(if ($k -eq $key) { 'Visible' } else { 'Collapsed' }) }
+    $PageTitle.Text = $PageInfo[$key].Title
+    $PageSub.Text   = $PageInfo[$key].Sub
+    Start-Anim $PageHost  ([Windows.UIElement]::OpacityProperty) 0 1 260 $null
+    Start-Anim $PageShift ([Windows.Media.TranslateTransform]::YProperty) 14 0 320 $null
+    if ($key -eq 'Start') { Update-Stats }
+}
+
+$NavItems = @(@{ Key = 'Start'; Glyph = [char]0xE80F; Text = 'Übersicht' })
+foreach ($k in @($Pages.Keys)) { if ($Icons.ContainsKey($k)) { $NavItems += @{ Key = $k; Glyph = $Icons[$k]; Text = $k } } }
+$NavItems += @{ Key = 'Log'; Glyph = [char]0xE81C; Text = 'Protokoll' }
+$NavButtons = @{}
+foreach ($item in $NavItems) {
+    $rb = New-Object Windows.Controls.RadioButton
+    $rb.Style = $NavStyle; $rb.GroupName = 'nav'; $rb.Tag = $item.Key
+    $sp = New-Object Windows.Controls.StackPanel; $sp.Orientation = 'Horizontal'
+    $g = New-Object Windows.Controls.TextBlock
+    $g.Text = $item.Glyph; $g.FontFamily = 'Segoe MDL2 Assets'; $g.FontSize = 14; $g.Width = 24; $g.VerticalAlignment = 'Center'
+    $l = New-Object Windows.Controls.TextBlock
+    $l.Text = $item.Text; $l.Margin = [Windows.Thickness]::new(8,0,0,0); $l.VerticalAlignment = 'Center'
+    [void]$sp.Children.Add($g); [void]$sp.Children.Add($l)
+    $rb.Content = $sp
+    $rb.Add_Checked({ Show-Page $this.Tag })
+    [void]$NavPanel.Children.Add($rb)
+    $NavButtons[$item.Key] = $rb
+}
+
+# ---------------------------------------------------------------- Zustand
+function Set-Badge($t, $text, $bg, $fg) {
+    $t.BadgeText.Text = $text; $t.BadgeText.Foreground = Brush $fg; $t.Badge.Background = Brush $bg
+}
+
+function Get-Pending {
+    @($Tweaks | Where-Object {
+        if ($_.Kind -eq 'Action') { [bool]$_.Toggle.IsChecked } else { [bool]$_.Toggle.IsChecked -ne $_.Applied }
+    })
+}
+
+function Update-Pending {
+    foreach ($t in $Tweaks) {
+        $on = [bool]$t.Toggle.IsChecked
+        if ($t.Kind -eq 'Action') {
+            if ($on) { Set-Badge $t 'Wird ausgeführt' '#3A2A1E' '#F5B36B' } else { Set-Badge $t 'Aktion' '#2A1E2A' '#E08AA0' }
+        } elseif ($on -ne $t.Applied) {
+            Set-Badge $t ($(if ($on) { 'Wird aktiviert' } else { 'Wird zurückgesetzt' })) '#3A2A1E' '#F5B36B'
+        } elseif ($t.Applied) {
+            Set-Badge $t 'Aktiv' '#1A3326' '#5EE59A'
+        } else {
+            Set-Badge $t 'Standard' '#1F1F24' '#8A8A96'
+        }
+    }
+    $n = @(Get-Pending).Count
+    if ($n -eq 0) { $PendingText.Text = 'Keine Änderungen ausstehend'; $PendingText.Foreground = Brush '#7A7A86' }
+    else { $PendingText.Text = "$n Änderung$(if ($n -ne 1) {'en'}) ausstehend"; $PendingText.Foreground = Brush '#F5B36B' }
+}
+
+function Refresh-State {
+    foreach ($t in $Tweaks) {
+        if ($t.Kind -eq 'Action') { $t.Toggle.IsChecked = $false }
+        else { $t.Applied = Test-Tweak $t; $t.Toggle.IsChecked = $t.Applied }
+    }
+    $toggles = @($Tweaks | Where-Object Kind -ne 'Action')
+    $ActiveText.Text = "$(@($toggles | Where-Object Applied).Count) von $($toggles.Count) Optimierungen aktiv"
+    Update-Pending
+}
+
+function Set-Busy($busy) {
+    foreach ($c in @($ApplyBtn, $RecBtn, $NoneBtn, $ExplorerLink, $RestoreLink, $LogoutLink) + $CatPages) { $c.IsEnabled = -not $busy }
+    $window.Cursor = $(if ($busy) { [Windows.Input.Cursors]::Wait } else { $null })
+    $Progress.Visibility = $(if ($busy) { 'Visible' } else { 'Hidden' })
+    Update-UI
+}
+
+function Update-Stats {
+    try {
+        $cpu = [int](Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction Stop).PercentProcessorTime
+        $CpuText.Text = "$cpu %"; $CpuBar.Value = $cpu
+    } catch {}
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem
+        $usedKB = $os.TotalVisibleMemorySize - $os.FreePhysicalMemory
+        $RamText.Text = '{0:N1} / {1:N0} GB' -f ($usedKB / 1MB), ($os.TotalVisibleMemorySize / 1MB)
+        $RamBar.Value = $usedKB / $os.TotalVisibleMemorySize * 100
+        $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
+        $DiskLabel.Text = "LAUFWERK $env:SystemDrive"
+        $DiskText.Text  = '{0:N0} GB frei' -f ($d.FreeSpace / 1GB)
+        $DiskBar.Value  = (1 - $d.FreeSpace / $d.Size) * 100
+    } catch {}
+}
+$StatsTimer = New-Object Windows.Threading.DispatcherTimer
+$StatsTimer.Interval = [TimeSpan]::FromSeconds(5)
+$StatsTimer.Add_Tick({
+    if ($MainView.Visibility -eq 'Visible' -and $PageStart.Visibility -eq 'Visible' -and $window.IsActive) { Update-Stats }
+})
+
+function New-RestorePoint {
+    Write-Log 'Erstelle Wiederherstellungspunkt … (kann eine Minute dauern)'
+    $k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+    $old = Get-RegValue $k 'SystemRestorePointCreationFrequency'
+    try {
+        Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
+        Set-RegValue $k 'SystemRestorePointCreationFrequency' 0 'DWord'
+        Checkpoint-Computer -Description "WinTweak $(Get-Date -Format 'yyyy-MM-dd HH:mm')" -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
+        $State.RestoreDone = $true
+        Write-Log '✔ Wiederherstellungspunkt erstellt.'
+        return $true
+    } catch {
+        Write-Log "✖ Wiederherstellungspunkt fehlgeschlagen: $($_.Exception.Message)"
+        return $false
+    } finally {
+        if ($null -eq $old) { Remove-ItemProperty -LiteralPath $k -Name 'SystemRestorePointCreationFrequency' -ErrorAction SilentlyContinue }
+        else { Set-RegValue $k 'SystemRestorePointCreationFrequency' $old 'DWord' }
+    }
+}
+
+# ---------------------------------------------------------------- Ressourcen sparen
+$ArtStory    = $window.FindResource('ArtStory')
+$SettingsDir = $BackupDir
+$AnimOffFile = Join-Path $SettingsDir 'animation.off'
+$Idle        = @{ Started = $false; Paused = $false }
+
+function Start-Art {
+    if (-not $AnimCheck.IsChecked -or $BackgroundImage) { return }
+    if (-not $Idle.Started) { $ArtStory.Begin($Art, $true); $Idle.Started = $true; $Idle.Paused = $false }
+    elseif ($Idle.Paused)   { $ArtStory.Resume($Art); $Idle.Paused = $false }
+}
+function Pause-Art {
+    if ($Idle.Started -and -not $Idle.Paused) { $ArtStory.Pause($Art); $Idle.Paused = $true }
+}
+function Stop-Art {
+    if ($Idle.Started) { $ArtStory.Stop($Art); $Idle.Started = $false; $Idle.Paused = $false }
+}
+function Clear-Memory {
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect()
+    try { [void][Native.WT]::EmptyWorkingSet((Get-Process -Id $PID).Handle) } catch {}
+}
+
+# Fenster im Hintergrund / minimiert: alles anhalten, Priorität senken, RAM freigeben
+$window.Add_Deactivated({ Pause-Art })
+$window.Add_Activated({
+    Start-Art
+    try { (Get-Process -Id $PID).PriorityClass = 'Normal' } catch {}
+    if ($MainView.Visibility -eq 'Visible' -and $PageStart.Visibility -eq 'Visible') { Update-Stats }
+})
+$window.Add_StateChanged({
+    if ($window.WindowState -eq 'Minimized') {
+        Pause-Art
+        try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch {}
+        Clear-Memory
+    }
+})
+$AnimCheck.IsChecked = -not (Test-Path $AnimOffFile)
+$AnimCheck.Add_Click({
+    if ($AnimCheck.IsChecked) {
+        Remove-Item $AnimOffFile -ErrorAction SilentlyContinue
+        Start-Art
+    } else {
+        if (-not (Test-Path $SettingsDir)) { New-Item -ItemType Directory -Path $SettingsDir -Force | Out-Null }
+        New-Item -ItemType File -Path $AnimOffFile -Force | Out-Null
+        Stop-Art
+    }
+})
+
+# ---------------------------------------------------------------- Login-Logik
+function Set-LoginMode($mode) {
+    $Login.Mode = $mode
+    if ($mode -eq 'create') {
+        $LoginSub.Text = 'Lege dein Konto für dieses Programm an'
+        $Pass2Row.Visibility = 'Visible'
+        $LoginBtn.ToolTip = 'Konto erstellen'
+        $LoginInfo.Text = 'Mind. 8 Zeichen · wird nur als Hash gespeichert'
+        $ForgotLink.Visibility = 'Collapsed'
+    } else {
+        $LoginSub.Text = 'Melde dich an, um fortzufahren'
+        $Pass2Row.Visibility = 'Collapsed'
+        $LoginBtn.ToolTip = 'Anmelden'
+        $LoginInfo.Text = ''
+        $ForgotLink.Visibility = 'Visible'
+    }
+}
+
+function Show-LoginError($msg) {
+    $LoginError.Text = $msg; $LoginError.Visibility = 'Visible'
+    $a = New-Object Windows.Media.Animation.DoubleAnimationUsingKeyFrames
+    $a.Duration = New-Object Windows.Duration ([TimeSpan]::FromMilliseconds(420))
+    $i = 0
+    foreach ($x in 0, -10, 10, -8, 8, -4, 4, 0) {
+        [void]$a.KeyFrames.Add((New-Object Windows.Media.Animation.LinearDoubleKeyFrame $x, ([Windows.Media.Animation.KeyTime]::FromTimeSpan([TimeSpan]::FromMilliseconds($i * 55)))))
+        $i++
+    }
+    $FormShake.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $a)
+}
+
+function Update-Placeholders {
+    $UserPh.Visibility  = $(if ($UserBox.Text)      { 'Hidden' } else { 'Visible' })
+    $PassPh.Visibility  = $(if ($PassBox.Password)  { 'Hidden' } else { 'Visible' })
+    $Pass2Ph.Visibility = $(if ($Pass2Box.Password) { 'Hidden' } else { 'Visible' })
+}
+
+function Enter-Main($user) {
+    $UserLabel.Text = "Angemeldet als $user"
+    $PassBox.Password = ''; $Pass2Box.Password = ''; Update-Placeholders
+    $LoginError.Visibility = 'Collapsed'
+    Start-Anim $LoginView ([Windows.UIElement]::OpacityProperty) 1 0 250 { $LoginView.Visibility = 'Collapsed' }
+    $MainView.Visibility = 'Visible'
+    Start-Anim $MainView ([Windows.UIElement]::OpacityProperty) 0 1 450 $null
+    if (-not $State.Started) {
+        $State.Started = $true
+        $NavButtons['Start'].IsChecked = $true
+        Write-Log "Willkommen, $user. Aktueller Zustand wird geprüft …"
+        Refresh-State
+        Write-Log "$(@($Tweaks | Where-Object Applied).Count) Optimierung(en) bereits aktiv."
+        Clear-Memory
+    } else { Update-Stats }
+    $StatsTimer.Start()
+}
+
+function Invoke-Login {
+    $user = $UserBox.Text.Trim()
+    $pw   = $PassBox.Password
+    if ((Get-Date) -lt $Login.LockedUntil) {
+        Show-LoginError ("Zu viele Fehlversuche. Bitte {0} s warten." -f [int]($Login.LockedUntil - (Get-Date)).TotalSeconds); return
+    }
+    if ($Login.Mode -eq 'create') {
+        if ($user.Length -lt 3)            { Show-LoginError 'Benutzername: mindestens 3 Zeichen.'; return }
+        if ($pw.Length -lt 8)              { Show-LoginError 'Passwort: mindestens 8 Zeichen.'; return }
+        if ($pw -cne $Pass2Box.Password)   { Show-LoginError 'Die Passwörter stimmen nicht überein.'; return }
+        Save-Account $user $pw
+        $acc = Get-Account
+        if ($RememberCheck.IsChecked) { Save-Session $acc }
+        Set-LoginMode 'login'
+        Enter-Main $user
+        return
+    }
+    $acc = Get-Account
+    $window.Cursor = [Windows.Input.Cursors]::Wait; Update-UI
+    $ok = $false
+    if ($acc -and $user -ieq $acc.User) { $ok = Test-Equal (New-PasswordHash $pw $acc.Salt).Hash $acc.Hash }
+    $window.Cursor = $null
+    if ($ok) {
+        $Login.Fails = 0
+        if ($RememberCheck.IsChecked) { Save-Session $acc } else { Remove-Item $SessionFile -ErrorAction SilentlyContinue }
+        Enter-Main $acc.User
+    } else {
+        $Login.Fails++
+        if ($Login.Fails -ge 5) {
+            $Login.LockedUntil = (Get-Date).AddSeconds(30 * [math]::Pow(2, $Login.Fails - 5))
+            Show-LoginError 'Zu viele Fehlversuche – Anmeldung vorübergehend gesperrt.'
+        } else {
+            Show-LoginError "Benutzername oder Passwort falsch. ($($Login.Fails)/5)"
+        }
+        $PassBox.Password = ''; Update-Placeholders; $PassBox.Focus() | Out-Null
+    }
+}
+
+# ---------------------------------------------------------------- Ereignisse
+$window.Add_MouseLeftButtonDown({ try { $window.DragMove() } catch {} })
+$MinBtn.Add_Click({ $window.WindowState = 'Minimized' })
+$CloseBtn.Add_Click({ $window.Close() })
+$window.Add_Closed({ $StatsTimer.Stop(); Stop-Art })
+
+$UserBox.Add_TextChanged({ Update-Placeholders })
+$PassBox.Add_PasswordChanged({ Update-Placeholders })
+$Pass2Box.Add_PasswordChanged({ Update-Placeholders })
+$LoginBtn.Add_Click({ Invoke-Login })
+$window.Add_KeyDown({
+    if ($_.Key -eq 'Return' -and $LoginView.Visibility -eq 'Visible') { Invoke-Login }
+})
+
+$ForgotLink.Add_Click({
+    if ($LoginUser -and $LoginHash) {
+        $msg = "Die Zugangsdaten sind fest im Skript hinterlegt.`n`nUm ein neues Passwort zu setzen, leere `$LoginUser, `$LoginSalt und `$LoginHash im Skript und lege beim nächsten Start ein neues Konto an."
+    } else {
+        $msg = "Aus Sicherheitsgründen kann das Passwort nicht angezeigt werden.`n`nZum Zurücksetzen lösche diese Datei und starte WinTweak neu:`n$AccountFile`n`nDeine Optimierungen und Sicherungen bleiben erhalten."
+    }
+    [void][Windows.MessageBox]::Show($msg, 'Passwort vergessen', 'OK', 'Information')
+})
+
+$LogoutLink.Add_Click({
+    Remove-Item $SessionFile -ErrorAction SilentlyContinue
+    $StatsTimer.Stop()
+    $RememberCheck.IsChecked = $false
+    Start-Anim $MainView ([Windows.UIElement]::OpacityProperty) 1 0 250 { $MainView.Visibility = 'Collapsed' }
+    $LoginView.Visibility = 'Visible'
+    Start-Anim $LoginView ([Windows.UIElement]::OpacityProperty) 0 1 400 $null
+    $PassBox.Focus() | Out-Null
+})
+
+$RecBtn.Add_Click({
+    foreach ($t in $Tweaks) { if ($t.Recommended) { $t.Toggle.IsChecked = $true } }
+    Update-Pending
+    Write-Log 'Empfohlene Optimierungen ausgewählt – mit „Änderungen übernehmen“ anwenden.'
+})
+$NoneBtn.Add_Click({
+    foreach ($t in $Tweaks) { $t.Toggle.IsChecked = $false }
+    Update-Pending
+})
+
+$RestoreLink.Add_Click({ Set-Busy $true; [void](New-RestorePoint); Set-Busy $false })
+
+$ExplorerLink.Add_Click({
+    Write-Log 'Starte Explorer neu …'
+    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 1500
+    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+    Write-Log '✔ Explorer neu gestartet.'
+})
+
+$ApplyBtn.Add_Click({
+    $pending = @(Get-Pending)
+    if ($pending.Count -eq 0) { Write-Log 'Keine Änderungen ausgewählt.'; return }
+    Set-Busy $true
+    if ($RestoreCheck.IsChecked -and -not $State.RestoreDone) {
+        if (-not (New-RestorePoint)) {
+            $a = [Windows.MessageBox]::Show('Der Wiederherstellungspunkt konnte nicht erstellt werden. Trotzdem fortfahren?', 'WinTweak', 'YesNo', 'Warning')
+            if ($a -ne 'Yes') { Set-Busy $false; return }
+        }
+    }
+    $Progress.Minimum = 0; $Progress.Maximum = $pending.Count; $Progress.Value = 0
+    $backup = Load-Backup
+    $ok = 0
+    foreach ($t in $pending) {
+        try {
+            if ($t.Kind -eq 'Action')    { Write-Log "▶ $($t.Title)"; Invoke-Apply $t $backup }
+            elseif ($t.Toggle.IsChecked) { Write-Log "▶ Aktiviere: $($t.Title)"; Invoke-Apply $t $backup }
+            else                         { Write-Log "↺ Setze zurück: $($t.Title)"; Invoke-Revert $t $backup }
+            $ok++
+        } catch { Write-Log "✖ Fehler bei $($t.Title): $($_.Exception.Message)" }
+        $Progress.Value++
+        Update-UI
+    }
+    Save-Backup $backup
+    Refresh-State
+    Set-Busy $false
+    $Progress.Maximum = 100
+    Write-Log "✔ Fertig: $ok von $($pending.Count) Änderungen übernommen. Manche wirken erst nach Explorer-Neustart oder Neuanmeldung."
+})
+
+# ---------------------------------------------------------------- Start
+$State.Started = $false
+$window.Add_ContentRendered({
+    Start-Art
+    $acc = Get-Account
+    if (-not $acc) { Set-LoginMode 'create' }
+    elseif (Test-Session $acc) { Enter-Main $acc.User; return }
+    else { Set-LoginMode 'login'; $UserBox.Text = $acc.User }
+    Update-Placeholders
+    if ($UserBox.Text) { $PassBox.Focus() | Out-Null } else { $UserBox.Focus() | Out-Null }
+})
+
+[void]$window.ShowDialog()
+}
+
+# ---------------------------------------------------------------- Start mit Admin-Rechten
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+               [Security.Principal.WindowsBuiltInRole]::Administrator)
+$isSTA   = [Threading.Thread]::CurrentThread.ApartmentState -eq 'STA'
+
+if ($isAdmin -and $isSTA -and $PSVersionTable.PSVersion.Major -le 5) {
+    . $WinTweakMain
+} else {
+    # Programm lokal ablegen und mit Administratorrechten neu starten
+    # (funktioniert auch bei privatem Repository, da nicht erneut heruntergeladen wird)
+    $file = Join-Path $env:TEMP 'WinTweak.ps1'
+    [IO.File]::WriteAllText($file, $WinTweakMain.ToString(), (New-Object Text.UTF8Encoding $true))
+    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -File `"$file`""
+    Write-Host 'WinTweak wird mit Administratorrechten gestartet ...' -ForegroundColor Cyan
+}
